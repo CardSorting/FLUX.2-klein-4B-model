@@ -2,6 +2,16 @@
 
 This document explains how to use the deployed `flux-klein-4b` Modal application from your own Python scripts or applications.
 
+## Deployment Info
+
+| Item | Value |
+|------|-------|
+| **Production URL** | `https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run` |
+| **App Dashboard** | [modal.com/apps/mariecoderinc/main/deployed/flux-klein-4b](https://modal.com/apps/mariecoderinc/main/deployed/flux-klein-4b) |
+| **Last Deployed** | 2026-01-17 |
+| **GPU** | NVIDIA A10G (24GB VRAM) |
+| **Model** | FLUX.2-klein-4B |
+
 ## Prerequisites
 
 You need the `modal` client installed and authenticated:
@@ -76,7 +86,7 @@ The API now uses an asynchronous "submit and poll" pattern. This is more robust 
 **POST** `/generate`
 
 ```bash
-curl -X POST "https://<your-modal-url>/generate" \
+curl -X POST "https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/generate" \
      -H "Content-Type: application/json" \
      -d '{
        "prompt": "A futuristic city in the style of cyberpunk"
@@ -95,7 +105,7 @@ curl -X POST "https://<your-modal-url>/generate" \
 **GET** `/result/{job_id}`
 
 ```bash
-curl "https://<your-modal-url>/result/550e8400-e29b-41d4-a716-446655440000" --output output.png
+curl "https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/result/550e8400-e29b-41d4-a716-446655440000" --output output.png
 ```
 
 - If the job is **still processing**, it returns a JSON status: `{"status": "generating"}`.
@@ -106,7 +116,7 @@ curl "https://<your-modal-url>/result/550e8400-e29b-41d4-a716-446655440000" --ou
 You can provide a `webhook_url` in the generate request. The API will POST a JSON notification once the job is finished or failed.
 
 ```bash
-curl -X POST "https://<url>/generate" \
+curl -X POST "https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/generate" \
      -H "Content-Type: application/json" \
      -d '{
        "prompt": "A futuristic city",
@@ -131,6 +141,31 @@ The API is optimized for high-volume production use:
 - **webhook_url** _(string, optional)_: Callback for completed jobs.
 
 ### Health Check & Status
-**GET** `/health` returns the overall system status.
 
-**GET** `/result/{job_id}` returns the image or the current status of a job.
+**GET** `/health` - Returns the overall system status.
+
+```bash
+curl https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/health
+```
+
+**GET** `/result/{job_id}` - Returns the image or the current status of a job.
+
+---
+
+## Quick Test
+
+```bash
+# Health check
+curl https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/health
+
+# Generate an image
+JOB_ID=$(curl -s -X POST "https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/generate" \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "A majestic dragon flying over mountains"}' | jq -r '.job_id')
+
+echo "Job ID: $JOB_ID"
+
+# Wait a few seconds, then download the result
+sleep 10
+curl "https://mariecoderinc--flux-klein-4b-fastapi-app.modal.run/result/$JOB_ID" --output dragon.png
+```

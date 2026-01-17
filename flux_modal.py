@@ -1,23 +1,17 @@
 import modal
-import torch
 import os
 
-# Define the image with necessary dependencies
 image = (
-    modal.Image.debian_slim()
-    # Install git for installing bleeding edge diffusers
+    modal.Image.debian_slim(python_version="3.10")
     .apt_install("git")
-    .pip_install(
-        "torch",
-        "transformers",
-        "accelerate",
-        "huggingface_hub",
-        "fastapi",
-        "uvicorn",
-        # Bleeding edge install for FLUX.2 Klein support
-        "git+https://github.com/huggingface/diffusers.git"
-    )
-    .env({"HF_TOKEN": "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"})
+    # Layer 1: Core ML Framework (Heaviest)
+    .pip_install("torch")
+    # Layer 2: Domain Libraries
+    .pip_install("transformers", "accelerate", "huggingface_hub")
+    # Layer 3: Web Infrastructure
+    .pip_install("fastapi", "uvicorn", "pydantic[email]")
+    # Layer 4: Specialized Components
+    .pip_install("git+https://github.com/huggingface/diffusers.git")
 )
 
 app = modal.App("flux-klein-4b", image=image)
@@ -39,12 +33,13 @@ stats_dict = modal.Dict.from_name("flux-klein-stats", create_if_missing=True) # 
     timeout=600, 
     volumes={MODEL_DIR: model_volume},
     secrets=[modal.Secret.from_dict({"HF_TOKEN": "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"})],
-    concurrency_limit=5, # Limit concurrent requests per container for stability
-    container_idle_timeout=240 # Keep warm for 4 mins to avoid cold starts
+    max_containers=5,
+    scaledown_window=240,
 )
 class Model:
     @modal.enter()
     def load_model(self):
+        import torch
         from diffusers import Flux2KleinPipeline
         from huggingface_hub import snapshot_download
         
@@ -85,9 +80,10 @@ class Model:
         # self.pipe.transformer = torch.compile(self.pipe.transformer, mode="max-autotune", fullgraph=True)
         # self.pipe.vae.decode = torch.compile(self.pipe.vae.decode, mode="max-autotune", fullgraph=True)
 
-    @modal.method(retries=3) # Retry on transient GPU errors
+    @modal.method()
     def generate(self, prompt: str, height: int = 1024, width: int = 1024, num_steps: int = 4, seed: int = 42) -> bytes:
         import io
+        import torch
         
         generator = torch.Generator(device=self.device).manual_seed(seed)
         
@@ -122,8 +118,8 @@ logger = logging.getLogger(__name__)
 web_app = FastAPI()
 
 # Configuration
-RATE_LIMIT_PER_MINUTE = 10
-MAX_QUEUE_DEPTH = 50
+RATE_LIMIT_PER_MINUTE = 60
+MAX_QUEUE_DEPTH = 100
 CIRCUIT_BREAKER_THRESHOLD = 0.5 # 50% failure rate
 CIRCUIT_BREAKER_WINDOW = 10 # Last 10 jobs
 
@@ -170,7 +166,7 @@ async def robustness_middleware(request: Request, call_next):
     return response
 
 class GenerateRequest(BaseModel):
-    prompt: str = Field(..., min_length=1, max_length=500)
+    prompt: str = Field(..., min_length=1, max_length=5000)
     height: Optional[int] = Field(1024, ge=256, le=1536)
     width: Optional[int] = Field(1024, ge=256, le=1536)
     num_steps: Optional[int] = Field(4, ge=1, le=20)
@@ -299,7 +295,7 @@ async def get_result(job_id: str):
     
     return job_data
 
-@app.function(allow_concurrent_inputs=100) # Higher limit for the web server
+@app.function()
 @modal.asgi_app()
 def fastapi_app():
     return web_app
