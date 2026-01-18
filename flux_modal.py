@@ -9,7 +9,7 @@ image = (
     # Layer 2: Domain Libraries
     .pip_install("transformers", "accelerate", "huggingface_hub")
     # Layer 3: Web Infrastructure
-    .pip_install("fastapi", "uvicorn", "pydantic[email]")
+    .pip_install("fastapi", "uvicorn", "pydantic[email]", "requests")
     # Layer 4: Specialized Components
     .pip_install("git+https://github.com/huggingface/diffusers.git")
 )
@@ -36,7 +36,7 @@ stats_dict = modal.Dict.from_name("flux-klein-stats", create_if_missing=True) # 
     max_containers=5,
     scaledown_window=240,
 )
-class Model:
+class FluxModel:
     @modal.enter()
     def load_model(self):
         import torch
@@ -100,6 +100,71 @@ class Model:
         byte_stream = io.BytesIO()
         image.save(byte_stream, format="PNG")
         return byte_stream.getvalue()
+
+    @modal.method()
+    def generate_job(self, job_id: str, request_data: dict, cache_key: str = None):
+        import io
+        import torch
+        import time
+        import requests
+        
+        payload = {"job_id": job_id, "status": "generating", "created_at": time.time()}
+        results_dict[job_id] = payload
+        
+        start_time = time.time()
+        try:
+            # Generate Logic inline to avoid extra calls/overhead
+            generator = torch.Generator(device=self.device).manual_seed(request_data["seed"])
+            
+            image = self.pipe(
+                prompt=request_data["prompt"],
+                height=request_data["height"],
+                width=request_data["width"],
+                guidance_scale=1.0,
+                num_inference_steps=request_data["num_steps"],
+                generator=generator
+            ).images[0]
+            
+            duration = time.time() - start_time
+            
+            # Convert to hex for storage
+            byte_stream = io.BytesIO()
+            image.save(byte_stream, format="PNG")
+            image_hex = byte_stream.getvalue().hex()
+            
+            final_payload = {
+                "status": "completed", 
+                "result": image_hex,
+                "duration": duration,
+                "completed_at": time.time()
+            }
+            results_dict[job_id] = final_payload
+            
+            # Cache the successful result
+            if cache_key:
+                cache_dict[cache_key] = job_id
+
+            # Update success stats for circuit breaker
+            fails = stats_dict.get("recent_fails", [])
+            fails.append(0) # 0 = success
+            stats_dict["recent_fails"] = fails[-CIRCUIT_BREAKER_WINDOW:]
+
+            if request_data.get("webhook_url"):
+                try: requests.post(request_data["webhook_url"], json={"job_id": job_id, "status": "completed"}, timeout=5)
+                except: pass
+
+        except Exception as e:
+            logger.error(f"Job {job_id} failed: {str(e)}")
+            results_dict[job_id] = {"status": "failed", "error": str(e), "failed_at": time.time()}
+            
+            # Update fail stats for circuit breaker
+            fails = stats_dict.get("recent_fails", [])
+            fails.append(1) # 1 = failure
+            stats_dict["recent_fails"] = fails[-CIRCUIT_BREAKER_WINDOW:]
+
+            if request_data.get("webhook_url"):
+                try: requests.post(request_data["webhook_url"], json={"job_id": job_id, "status": "failed"}, timeout=5)
+                except: pass
 
 from fastapi import FastAPI, Response, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -174,62 +239,10 @@ class GenerateRequest(BaseModel):
     webhook_url: Optional[str] = Field(None, description="Optional URL to POST result to")
     use_cache: Optional[bool] = Field(True, description="Whether to use cached results")
 
-@app.function()
-def process_generation(job_id: str, request_data: dict, cache_key: str = None):
-    payload = {"job_id": job_id, "status": "generating", "created_at": time.time()}
-    results_dict[job_id] = payload
-    
-    start_time = time.time()
-    try:
-        model = Model()
-        image_bytes = model.generate.remote(
-            prompt=request_data["prompt"],
-            height=request_data["height"],
-            width=request_data["width"],
-            num_steps=request_data["num_steps"],
-            seed=request_data["seed"]
-        )
-        duration = time.time() - start_time
-        image_hex = image_bytes.hex()
-        
-        final_payload = {
-            "status": "completed", 
-            "result": image_hex,
-            "duration": duration,
-            "completed_at": time.time()
-        }
-        results_dict[job_id] = final_payload
-        
-        # Cache the successful result
-        if cache_key:
-            cache_dict[cache_key] = job_id
 
-        # Update success stats for circuit breaker
-        fails = stats_dict.get("recent_fails", [])
-        fails.append(0) # 0 = success
-        stats_dict["recent_fails"] = fails[-CIRCUIT_BREAKER_WINDOW:]
-
-        if request_data.get("webhook_url"):
-            import requests
-            try: requests.post(request_data["webhook_url"], json={"job_id": job_id, "status": "completed"}, timeout=5)
-            except: pass
-
-    except Exception as e:
-        logger.error(f"Job {job_id} failed: {str(e)}")
-        results_dict[job_id] = {"status": "failed", "error": str(e), "failed_at": time.time()}
-        
-        # Update fail stats for circuit breaker
-        fails = stats_dict.get("recent_fails", [])
-        fails.append(1) # 1 = failure
-        stats_dict["recent_fails"] = fails[-CIRCUIT_BREAKER_WINDOW:]
-
-        if request_data.get("webhook_url"):
-            import requests
-            try: requests.post(request_data["webhook_url"], json={"job_id": job_id, "status": "failed"}, timeout=5)
-            except: pass
 
 @app.function(schedule=modal.Period(hours=1))
-def cleanup_jobs():
+def cleanup_flux_jobs():
     """Prune jobs older than 24 hours from the Dict."""
     now = time.time()
     pruned_count = 0
@@ -277,7 +290,8 @@ async def generate_image(request: GenerateRequest):
     logger.info(f"Received request, job_id: {job_id}, cache_key: {cache_key}")
     
     # Trigger background generation
-    process_generation.spawn(job_id, request.dict(), cache_key)
+    # Trigger background generation
+    FluxModel().generate_job.spawn(job_id, request.dict(), cache_key)
     
     return {"job_id": job_id, "status": "queued"}
 
@@ -297,14 +311,14 @@ async def get_result(job_id: str):
 
 @app.function()
 @modal.asgi_app()
-def fastapi_app():
+def flux_fastapi_app():
     return web_app
 
 @app.local_entrypoint()
 def main():
     import time
     
-    model = Model()
+    model = FluxModel()
     print("Starting 10-image benchmark...")
     
     prompts = [
