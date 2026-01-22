@@ -21,7 +21,7 @@ app = modal.App("flux-klein-4b", image=image)
 model_volume = modal.Volume.from_name("flux-klein-4b-vol", create_if_missing=True)
 MODEL_DIR = "/model"
 
-# Storage for generation jobs and results (TTL handled by cleanup cron)
+# Storage for generation jobs and results
 results_dict = modal.Dict.from_name("flux-klein-jobs", create_if_missing=True)
 
 # Shared state for throughput management
@@ -241,20 +241,7 @@ class GenerateRequest(BaseModel):
 
 
 
-@app.function(schedule=modal.Period(hours=1))
-def cleanup_flux_jobs():
-    """Prune jobs older than 24 hours from the Dict."""
-    now = time.time()
-    pruned_count = 0
-    # Modal Dict keys() is an iterator
-    for job_id in list(results_dict.keys()):
-        job = results_dict.get(job_id)
-        # Check created_at or completed_at
-        ts = job.get("created_at") or job.get("completed_at") or job.get("failed_at")
-        if ts and (now - ts) > 86400: # 24 hours
-            del results_dict[job_id]
-            pruned_count += 1
-    logger.info(f"Pruned {pruned_count} old jobs from results_dict.")
+
 
 @web_app.get("/health")
 async def health():
