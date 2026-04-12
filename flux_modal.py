@@ -36,10 +36,10 @@ stats_dict = modal.Dict.from_name("flux-klein-stats", create_if_missing=True) # 
 
 @app.cls(
     gpu="A100-40GB", 
-    timeout=600, 
+    timeout=900, 
     volumes={MODEL_DIR: model_volume},
     secrets=[modal.Secret.from_dict({"HF_TOKEN": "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"})],
-    max_containers=3, # Reduced slightly for A100 costs/availability
+    max_containers=5, 
     scaledown_window=240,
 )
 class FluxModel:
@@ -99,6 +99,7 @@ class FluxModel:
         import time
         import requests
         import base64
+        import inspect
         from PIL import Image
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
@@ -167,16 +168,26 @@ class FluxModel:
 
             generator = torch.Generator(device=self.device).manual_seed(request_data["seed"])
             
-            # Use the unified pipe directly. strength is NOT supported by Flux2KleinKVPipeline.
-            # We pass image=init_image for editing, or leave it None for text-to-image.
-            image = self.pipe(
-                prompt=request_data["prompt"],
-                image=init_image,
-                num_inference_steps=request_data["num_steps"],
-                generator=generator,
-                width=request_data["width"],
-                height=request_data["height"]
-            ).images[0]
+            # Signature-aware pipeline call
+            # Map request_data keys to pipe parameters
+            pipe_params = {
+                "prompt": request_data["prompt"],
+                "image": init_image,
+                "num_inference_steps": request_data["num_steps"],
+                "guidance_scale": request_data.get("guidance_scale", 3.5),
+                "generator": generator,
+                "width": request_data["width"],
+                "height": request_data["height"]
+            }
+            
+            # Filter parameters based on pipeline's __call__ signature
+            sig = inspect.signature(self.pipe.__call__)
+            filtered_params = {k: v for k, v in pipe_params.items() if k in sig.parameters}
+            
+            logger.info(f"[Job {job_id}] Calling pipe with params: {list(filtered_params.keys())}")
+            
+            # Use the unified pipe directly.
+            image = self.pipe(**filtered_params).images[0]
             
             duration = time.time() - start_time
             
@@ -268,10 +279,10 @@ logger = logging.getLogger(__name__)
 web_app = FastAPI()
 
 # Configuration
-RATE_LIMIT_PER_MINUTE = 60
-MAX_QUEUE_DEPTH = 100
-CIRCUIT_BREAKER_THRESHOLD = 0.5 # 50% failure rate
-CIRCUIT_BREAKER_WINDOW = 10 # Last 10 jobs
+RATE_LIMIT_PER_MINUTE = 120
+MAX_QUEUE_DEPTH = 200
+CIRCUIT_BREAKER_THRESHOLD = 0.8 # 80% failure rate
+CIRCUIT_BREAKER_WINDOW = 20 # Last 20 jobs
 
 def get_circuit_breaker_status():
     fails = stats_dict.get("recent_fails", [])
@@ -322,7 +333,8 @@ class EditRequest(BaseModel):
     image: str = Field(..., description="Base64 encoded string OR public URL of the input image")
     height: Optional[int] = Field(1024, ge=256, le=1536)
     width: Optional[int] = Field(1024, ge=256, le=1536)
-    num_steps: Optional[int] = Field(4, ge=1, le=20)
+    num_steps: Optional[int] = Field(4, ge=1, le=50)
+    guidance_scale: Optional[float] = Field(3.5, ge=0.0, le=20.0)
     seed: Optional[int] = Field(42, ge=0)
     webhook_url: Optional[str] = Field(None, description="Optional URL to POST result to")
     use_cache: Optional[bool] = Field(True, description="Whether to use cached results")
